@@ -1422,50 +1422,100 @@ class _EditorPageState extends State<EditorPage> {
       return;
     }
 
-    // Pick image
+    // Pick image(s): gallery supports multi-select
     final picker = ImagePicker();
-    final file = await picker.pickImage(
-      source: source == _EditorImageSource.gallery
-          ? ImageSource.gallery
-          : ImageSource.camera,
-      maxWidth: 2048,
-    );
-    if (file == null) return;
+    final List<XFile> files;
+    if (source == _EditorImageSource.gallery) {
+      files = await picker.pickMultiImage(maxWidth: 2048);
+    } else {
+      final file = await picker.pickImage(
+        source: ImageSource.camera,
+        maxWidth: 2048,
+      );
+      files = file == null ? const [] : [file];
+    }
+    if (files.isEmpty) return;
 
     if (!mounted) return;
     setState(() => _uploading = true);
 
-    // Upload (with compression if enabled)
-    final bytes = await file.readAsBytes();
-    final result = await imageHost.uploadWithCompress(bytes, file.name);
+    try {
+      var uploaded = 0;
+      String? firstError;
+      final compressMessages = <String>[];
 
-    if (!mounted) return;
-    setState(() => _uploading = false);
+      // Upload and insert one by one
+      for (final file in files) {
+        // Upload (with compression if enabled)
+        final bytes = await file.readAsBytes();
+        final result = await imageHost.uploadWithCompress(bytes, file.name);
+        if (!mounted) return;
 
-    if (result.success && result.url != null) {
-      _insertBlock('![${file.name}](${result.url})');
+        if (result.success && result.url != null) {
+          _insertBlock('![${file.name}](${result.url})');
+          uploaded++;
+          if (result.wasCompressed) {
+            final compressed = result.compressResult!;
+            compressMessages.add(
+              '${compressed.originalSizeFormatted} → ${compressed.compressedSizeFormatted} '
+              '(-${compressed.ratio.toStringAsFixed(0)}%)',
+            );
+          }
+        } else {
+          firstError ??= result.error ?? _label('上传失败', 'Upload failed');
+        }
+      }
 
-      // Show compression effect if compressed
-      if (result.wasCompressed && mounted) {
-        final compressResult = result.compressResult!;
-        final s = AppStrings.current;
+      if (!mounted) return;
+
+      final messages = <String>[];
+      if (uploaded > 1) {
+        messages.add(_label('已上传 $uploaded 张图片', '$uploaded images uploaded'));
+      }
+      if (compressMessages.isNotEmpty) {
+        messages.add(
+          '${AppStrings.current.imageCompressResult}: ${compressMessages.join(', ')}',
+        );
+      }
+      if (messages.isNotEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(
-              '${s.imageCompressResult}: ${compressResult.originalSizeFormatted} → ${compressResult.compressedSizeFormatted} '
-              '(-${compressResult.ratio.toStringAsFixed(0)}%)',
-            ),
+            content: Text(messages.join('\n')),
             duration: const Duration(seconds: 3),
           ),
         );
       }
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('${_label('上传失败', 'Upload failed')}: ${result.error}'),
-          backgroundColor: Colors.red,
-        ),
+
+      final failed = files.length - uploaded;
+      if (failed > 0 && firstError != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              failed > 1
+                  ? '${_label('上传失败', 'Upload failed')} ($failed): $firstError'
+                  : '${_label('上传失败', 'Upload failed')}: $firstError',
+            ),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    } catch (e, stack) {
+      await LogService.instance.logException(
+        e,
+        stack,
+        tag: 'Editor',
+        context: '上传或插入相册图片失败',
       );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(_label('上传失败', 'Upload failed')),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _uploading = false);
     }
   }
 
